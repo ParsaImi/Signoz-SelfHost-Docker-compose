@@ -1,11 +1,7 @@
 # Signoz Documantation
 
-## Otel Collector Configuration
+## Otel Collector Configuration Explanation
 
-
-```
-
-## Explanation
 
 ```yaml
 connectors:
@@ -20,6 +16,7 @@ connectors:
 This defines internal connectors that bridge different pipelines. The signozmeter connector collects metadata about the collector's own operation and forwards it to the meter pipeline.
 
 
+--------------------------------------------------------------------------------
 ```yaml
 receivers:
   otlp:
@@ -54,6 +51,7 @@ OLTP receiver:
 
 This is your main telemetry ingestion point. It accepts OpenTelemetry Protocol data over both gRPC (port 4317) and HTTP (port 4318). These are the standard ports where your instrumented applications send traces, metrics, and logs. The 0.0.0.0 binding means it listens on all network interfaces.
 
+
 HTTP Check Receiver:
 
 his performs active monitoring - synthetic checks against your application endpoints every 10 seconds. It's hitting three endpoints on negin-app service: the root path, /docs, and /api. This generates uptime and response time metrics, essentially acting as a health checker.
@@ -63,6 +61,67 @@ Prometheus Receiver:
 
 Scrapes Prometheus-format metrics. It's configured to scrape itself (localhost:8888) every 60 seconds, collecting the collector's own operational metrics like request rates, queue sizes, and processing times.
 
+--------------------------------------------------------------------------------
+
+```yaml
+processors:
+  batch:
+    send_batch_size: 10000
+    send_batch_max_size: 11000
+    timeout: 10s
+  batch/meter:
+    send_batch_size: 20000
+    send_batch_max_size: 25000
+    timeout: 1s
+  resourcedetection:
+    # Using OTEL_RESOURCE_ATTRIBUTES envvar, env detector adds custom labels.
+    detectors: [env, system]
+    timeout: 2s
+  signozspanmetrics/delta:
+    metrics_exporter: signozclickhousemetrics
+    metrics_flush_interval: 60s
+    latency_histogram_buckets:
+      [
+        100us,
+        1ms,
+        2ms,
+        6ms,
+        10ms,
+        50ms,
+        100ms,
+        250ms,
+        500ms,
+        1000ms,
+        1400ms,
+        2000ms,
+        5s,
+        10s,
+        20s,
+        40s,
+        60s,
+      ]
+    dimensions_cache_size: 100000
+    aggregation_temporality: AGGREGATION_TEMPORALITY_DELTA
+    enable_exp_histogram: true
+    dimensions:
+      - name: service.namespace
+        default: default
+      - name: deployment.environment
+        default: default
+      # This is added to ensure the uniqueness of the timeseries
+      # Otherwise, identical timeseries produced by multiple replicas of
+      # collectors result in incorrect APM metrics
+      - name: signoz.collector.id
+      - name: service.version
+      - name: browser.platform
+      - name: browser.mobile
+      - name: k8s.cluster.name
+      - name: k8s.node.name
+      - name: k8s.namespace.name
+      - name: host.name
+      - name: host.type
+      - name: container.name
+```
 ### Processors Section
 
 batch Processors: 
@@ -75,7 +134,7 @@ A specialized batch processor for meter data with more aggressive batching (20,0
 
 ### Resource Detectin
 
-resourcedetection
+resourcedetection:
 
 Automatically enriches telemetry with system metadata. It detects environment variables (custom labels you set) and system information (hostname, OS, etc.) within 2 seconds. This adds valuable context to your observability data.
 
@@ -85,9 +144,40 @@ signozspanmetrics/delta
 
 This is a critical component that converts trace spans into RED metrics (Rate, Error, Duration). It generates histograms with custom latency buckets ranging from 100 microseconds to 60 seconds, enabling accurate percentile calculations. The delta aggregation temporality means it sends incremental values rather than cumulative totals. It maintains a 100,000-entry cache for cardinality management and includes experimental exponential histograms for better precision at scale.
 
+--------------------------------------------------------------------------------
+
+```yaml
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  pprof:
+    endpoint: 0.0.0.0:1777
+```
+
 ### Extensions Section
 
 Extensions provide auxiliary functionality. The health check endpoint (port 13133) allows load balancers and orchestrators to verify the collector is alive. The pprof endpoint (port 1777) enables Go runtime profiling for performance debugging.
+
+--------------------------------------------------------------------------------
+
+```yaml
+exporters:
+  clickhousetraces:
+    datasource: tcp://clickhouse:9000/signoz_traces
+    low_cardinal_exception_grouping: ${env:LOW_CARDINAL_EXCEPTION_GROUPING}
+    use_new_schema: true
+  signozclickhousemetrics:
+    dsn: tcp://clickhouse:9000/signoz_metrics
+  clickhouselogsexporter:
+    dsn: tcp://clickhouse:9000/signoz_logs
+    timeout: 10s
+    use_new_schema: true
+  signozclickhousemeter:
+    dsn: tcp://clickhouse:9000/signoz_meter
+    timeout: 45s
+    sending_queue:
+      enabled: false
+```
 
 ### Exporters Section
 
@@ -106,6 +196,39 @@ Exports logs to signoz_logs database with a 10-second timeout. Also using the ne
 ClickHouse Meter:
 
 Handles high-cardinality meter data with a 45-second timeout. The sending queue is disabled, meaning it processes synchronously - if ClickHouse is slow, backpressure propagates upstream.
+
+--------------------------------------------------------------------------------
+
+```yaml
+service:
+  telemetry:
+    logs:
+      encoding: json
+  extensions:
+    - health_check
+    - pprof
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [signozspanmetrics/delta, batch]
+      exporters: [clickhousetraces, signozmeter]
+    metrics:
+      receivers: [otlp, httpcheck]
+      processors: [batch]
+      exporters: [signozclickhousemetrics, signozmeter]
+    metrics/prometheus:
+      receivers: [prometheus]
+      processors: [batch]
+      exporters: [signozclickhousemetrics, signozmeter]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [clickhouselogsexporter, signozmeter]
+    metrics/meter:
+      receivers: [signozmeter]
+      processors: [batch/meter]
+      exporters: [signozclickhousemeter]
+```
 
 ### Service Selection:
 
